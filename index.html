@@ -14,7 +14,6 @@
     }
   }
   </script>
-/*- CSS -*/
   <style>
     * {
       box-sizing: border-box;
@@ -191,6 +190,10 @@
 
     let modelRoot = null;
     let initialFitScale = 1;
+
+    // GLB 애니메이션
+    let mixer = null;
+    const clock = new THREE.Clock();
 
     let video = null;
     let videoTexture = null;
@@ -746,6 +749,29 @@
 
         modelMoveGroup.add(orientationGroup);
 
+        // 애니메이션 재생 준비
+        console.log(
+          "애니메이션 목록:",
+          gltf.animations.map((clip) => clip.name)
+        );
+
+        if (gltf.animations.length > 0) {
+
+          mixer = new THREE.AnimationMixer(model);
+
+          gltf.animations.forEach((clip) => {
+            mixer.clipAction(clip).play();
+          });
+
+          // 뼈대 애니메이션 모델이 움직이다가 화면에서 사라지는 현상 방지
+          model.traverse((child) => {
+            if (child.isSkinnedMesh) {
+              child.frustumCulled = false;
+            }
+          });
+
+        }
+
       },
 
       undefined,
@@ -809,6 +835,15 @@
         starting = false;
 
         renderer.setAnimationLoop(() => {
+
+          // 지난 프레임 이후 흐른 시간(초). 매 프레임 호출해야 시간이 튀지 않음
+          const delta = clock.getDelta();
+
+          // 마커가 보일 때만 애니메이션 진행
+          if (mixer && targetVisible) {
+            mixer.update(delta);
+          }
+
           updateVideoBar();
           renderer.render(scene, camera);
         });

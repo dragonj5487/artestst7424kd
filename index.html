@@ -139,7 +139,7 @@
       videoFile: "./background.mp4", // 영상 변경시 여기!!!
 
       modelSize: 3.0,       // 모델의 가장 긴 변을 이 길이(m)로 자동 맞춤 (마커 버전과 같은 방식)
-      modelRotationY: 180,  // 모델 방향(도). 반대로 보이면 0 / 180 변경
+      modelRotationY: 0,    // 처음 나타날 때 방향 보정(도). 0 = 가방 앞면이 나를 향함
       minZoom: 0.2,         // 손가락 축소 한계 (처음 크기의 배수)
       maxZoom: 5,           // 손가락 확대 한계 (처음 크기의 배수)
       eyeHeight: 1.4,       // 폰을 든 높이(m) 사람의 시선값!!! 
@@ -147,7 +147,7 @@
 
       panelWidth: 3.0,      // 이미지/영상 가로 길이(m)
       panelGap: 0.3,       // 영상과 이미지 사이 간격(m)
-      panelOffset: 1.2,     // 오브젝트와 같이 있을 때, 이미지와 영상이 우측으로 표출되는 거리(m)
+      panelOffset: 3.0,     // 오브젝트와 같이 있을 때, 이미지와 영상이 우측으로 표출되는 거리(m)
 
       loadRadius: 30,       // 이 거리(m) 안이면 glb/이미지 불러오기
       unloadRadius: 50,     // 이 거리(m) 밖이면 제거 (깜빡임 방지 여유)
@@ -379,6 +379,7 @@
         hasModel: false,
         mixer: null,                       // GLB 애니메이션
         fit: null,                         // 터치로 조작할 모델 그룹
+        faced: false,                      // 처음 방향을 맞췄는지 여부
         baseScale: 1,                      // 모델의 처음 크기
         moved: { image: new THREE.Vector3(), video: new THREE.Vector3() },  // 패널을 옮긴 거리
         disposed: false,
@@ -413,7 +414,6 @@
           const fit = new THREE.Group();
           fit.scale.setScalar(o.modelSize / maxDimension);
           fit.position.y = o.lift;
-          fit.rotation.y = THREE.MathUtils.degToRad(cfg.modelRotationY);
           fit.add(model);
           content.add(fit);
           entry.fit = fit;
@@ -545,7 +545,15 @@
           active.forEach((e) => {
             if (e.mixer) e.mixer.update(delta);
             e.root.getWorldPosition(objWorld);
-            e.panels.rotation.y = Math.atan2(camWorld.x - objWorld.x, camWorld.z - objWorld.z);
+            const faceAngle = Math.atan2(camWorld.x - objWorld.x, camWorld.z - objWorld.z);
+            e.panels.rotation.y = faceAngle;
+
+            // 모델은 처음 한 번만 앞면이 나를 향하게 맞춤 (이후에는 방향 고정)
+            if (e.fit && !e.faced) {
+              e.fit.rotation.y = faceAngle + THREE.MathUtils.degToRad(cfg.modelRotationY);
+              e.fit.updateMatrixWorld(true);
+              e.faced = true;
+            }
           });
         };
 

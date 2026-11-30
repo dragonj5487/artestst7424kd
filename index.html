@@ -156,6 +156,7 @@
     let starting = false;
 
     const gltfLoader = new GLTFLoader();
+    const clock = new THREE.Clock();   // 애니메이션 시간 계산용
     const textureLoader = new THREE.TextureLoader();
 
     const videoState = { id: null, video: null, texture: null, plane: null };
@@ -362,7 +363,8 @@
         o, root, content, panels,
         imagePlane: null, imgH: 0,
         videoPlane: null, videoH: 0,
-        hasModel: false,                   
+        hasModel: false,
+        mixer: null,                       // GLB 애니메이션
         disposed: false,
         fail: { model: false, image: false, video: false }
       };
@@ -397,6 +399,14 @@
           fit.position.y = o.lift;
           fit.add(model);
           content.add(fit);
+
+          // GLB 애니메이션 재생
+          if (gltf.animations.length > 0) {
+            entry.mixer = new THREE.AnimationMixer(model);
+            gltf.animations.forEach((clip) => {
+              entry.mixer.clipAction(clip).play();
+            });
+          }
 
           entry.hasModel = true;
           layoutPanels(entry);
@@ -512,7 +522,9 @@
         // 이미지/영상이 사용자 쪽을 바라보게 회전
         app.scene.onBeforeRender = (renderer, scene, camera) => {
           camera.getWorldPosition(camWorld);
+          const delta = clock.getDelta();   // 이전 프레임 이후 지난 시간(초)
           active.forEach((e) => {
+            if (e.mixer) e.mixer.update(delta);
             e.root.getWorldPosition(objWorld);
             e.panels.rotation.y = Math.atan2(camWorld.x - objWorld.x, camWorld.z - objWorld.z);
           });

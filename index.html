@@ -27,6 +27,14 @@
       font-family: sans-serif;
     }
 
+    /* 모델 드래그 중 화면 스크롤/확대 방지 */
+    html, body, canvas {
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+    }
+
     /* z-index: LocAR 3D 캔버스가 999 이므로 화면 UI 는 그보다 크게 둡니다 */
     #status {
       position: fixed;
@@ -131,6 +139,9 @@
       videoFile: "./background.mp4", // 영상 변경시 여기!!!
 
       modelSize: 3.0,       // 모델의 가장 긴 변을 이 길이(m)로 자동 맞춤 (마커 버전과 같은 방식)
+      modelRotationY: 180,  // 모델 방향(도). 반대로 보이면 0 / 180 변경
+      minZoom: 0.2,         // 손가락 축소 한계 (처음 크기의 배수)
+      maxZoom: 5,           // 손가락 확대 한계 (처음 크기의 배수)
       eyeHeight: 1.4,       // 폰을 든 높이(m) 사람의 시선값!!! 
       lift: 0.4,            // 바닥에서 오브젝트를 띄우는 높이(m). 0 이면 바닥에 닿는다!!! 피하자!!! 파묻힐 수 있음!
 
@@ -156,6 +167,7 @@
     let starting = false;
 
     const gltfLoader = new GLTFLoader();
+    const clock = new THREE.Clock();   // 애니메이션 시간 계산용
     const textureLoader = new THREE.TextureLoader();
 
     const videoState = { id: null, video: null, texture: null, plane: null };
@@ -341,11 +353,13 @@
       const x = e.hasModel ? cfg.panelOffset : 0;
 
       if (e.imagePlane) {
-        e.imagePlane.position.set(x, base + e.imgH / 2, 0);
+        e.imagePlane.userData.base = new THREE.Vector3(x, base + e.imgH / 2, 0);
+        e.imagePlane.position.copy(e.imagePlane.userData.base).add(e.moved.image);
       }
       if (e.videoPlane) {
         const below = e.imgH ? e.imgH + cfg.panelGap : 0;
-        e.videoPlane.position.set(x, base + below + e.videoH / 2, 0);
+        e.videoPlane.userData.base = new THREE.Vector3(x, base + below + e.videoH / 2, 0);
+        e.videoPlane.position.copy(e.videoPlane.userData.base).add(e.moved.video);
       }
     }
 
@@ -362,7 +376,11 @@
         o, root, content, panels,
         imagePlane: null, imgH: 0,
         videoPlane: null, videoH: 0,
-        hasModel: false,                   
+        hasModel: false,
+        mixer: null,                       // GLB 애니메이션
+        fit: null,                         // 터치로 조작할 모델 그룹
+        baseScale: 1,                      // 모델의 처음 크기
+        moved: { image: new THREE.Vector3(), video: new THREE.Vector3() },  // 패널을 옮긴 거리
         disposed: false,
         fail: { model: false, image: false, video: false }
       };
@@ -395,8 +413,19 @@
           const fit = new THREE.Group();
           fit.scale.setScalar(o.modelSize / maxDimension);
           fit.position.y = o.lift;
+          fit.rotation.y = THREE.MathUtils.degToRad(cfg.modelRotationY);
           fit.add(model);
           content.add(fit);
+          entry.fit = fit;
+          entry.baseScale = fit.scale.x;
+
+          // GLB 애니메이션 재생
+          if (gltf.animations.length > 0) {
+            entry.mixer = new THREE.AnimationMixer(model);
+            gltf.animations.forEach((clip) => {
+              entry.mixer.clipAction(clip).play();
+            });
+          }
 
           entry.hasModel = true;
           layoutPanels(entry);
@@ -512,7 +541,9 @@
         // 이미지/영상이 사용자 쪽을 바라보게 회전
         app.scene.onBeforeRender = (renderer, scene, camera) => {
           camera.getWorldPosition(camWorld);
+          const delta = clock.getDelta();
           active.forEach((e) => {
+            if (e.mixer) e.mixer.update(delta);
             e.root.getWorldPosition(objWorld);
             e.panels.rotation.y = Math.atan2(camWorld.x - objWorld.x, camWorld.z - objWorld.z);
           });
@@ -556,6 +587,176 @@
       }
 
     }
+
+    // ===== 터치 조작 =====
+    // 한 손가락: 모델 / 이미지 / 영상 각각 이동
+    // 두 손가락(모델 위): 벌리기·오므리기 = 확대·축소, 비틀기 = 회전
+    const raycaster = new THREE.Raycaster();
+    const pointerNdc = new THREE.Vector2();
+    const dragPlane = new THREE.Plane();
+    const dragPoint = new THREE.Vector3();
+    const planeNormal = new THREE.Vector3();
+    const hitBox = new THREE.Box3();
+    const pointers = new Map();   // pointerId -> { x, y }
+    let drag = null;              // 한 손가락 이동 상태
+    let gesture = null;           // 두 손가락 확대/회전 상태
+
+    // 화면 좌표 -> 카메라에서 나가는 광선
+    function setRay(x, y) {
+      pointerNdc.set(
+        (x / window.innerWidth) * 2 - 1,
+        -(y / window.innerHeight) * 2 + 1
+      );
+      app.camera.updateMatrixWorld();
+      raycaster.setFromCamera(pointerNdc, app.camera);
+    }
+
+    // 터치한 대상 찾기: { entry, type: "model" | "image" | "video", object }
+    function pickTarget(x, y) {
+      setRay(x, y);
+
+      // 1) 실제 형태에 닿은 것 중 가장 가까운 대상
+      let best = null;
+      active.forEach((e) => {
+        e.root.updateWorldMatrix(true, true);
+        [["model", e.fit], ["image", e.imagePlane], ["video", e.videoPlane]].forEach(([type, object]) => {
+          if (!object) return;
+          const hit = raycaster.intersectObject(object, true)[0];
+          if (hit && (!best || hit.distance < best.distance)) {
+            best = { entry: e, type, object, distance: hit.distance };
+          }
+        });
+      });
+      if (best) return best;
+
+      // 2) 아무것도 안 닿았으면 모델을 감싼 상자로 넉넉하게 판정 (날개 사이 빈 곳 등)
+      active.forEach((e) => {
+        if (best || !e.fit) return;
+        hitBox.setFromObject(e.fit);
+        if (raycaster.ray.intersectsBox(hitBox)) best = { entry: e, type: "model", object: e.fit };
+      });
+      return best;
+    }
+
+    function startDrag(pointerId, x, y) {
+      const target = pickTarget(x, y);
+      if (!target) return;
+
+      // 대상 중심 깊이에서 화면과 평행한 이동 평면
+      hitBox.setFromObject(target.object);
+      const center = hitBox.getCenter(new THREE.Vector3());
+      app.camera.getWorldDirection(planeNormal);
+      dragPlane.setFromNormalAndCoplanarPoint(planeNormal, center);
+      if (!raycaster.ray.intersectPlane(dragPlane, dragPoint)) return;
+
+      // 잡는 순간 대상이 튀지 않도록 차이 저장
+      const offset = target.object.getWorldPosition(new THREE.Vector3()).sub(dragPoint);
+
+      drag = { ...target, pointerId, offset };
+    }
+
+    // 두 손가락 사이의 거리와 각도
+    function getTwoFinger() {
+      const [a, b] = Array.from(pointers.values());
+      return {
+        distance: Math.hypot(b.x - a.x, b.y - a.y),
+        angle: Math.atan2(b.y - a.y, b.x - a.x)
+      };
+    }
+
+    function startGesture() {
+      const [a, b] = Array.from(pointers.values());
+
+      // 두 손가락 중 하나 또는 가운데 지점이 모델 위면 모델 조작
+      const target = [a, b, { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }]
+        .map((p) => pickTarget(p.x, p.y))
+        .find((t) => t && t.type === "model");
+      if (!target) return;
+
+      const start = getTwoFinger();
+      gesture = {
+        entry: target.entry,
+        startDistance: Math.max(start.distance, 1),
+        startScale: target.entry.fit.scale.x,
+        lastAngle: start.angle
+      };
+    }
+
+    function updateGesture() {
+      const e = gesture.entry;
+      const now = getTwoFinger();
+
+      // 확대 / 축소
+      e.fit.scale.setScalar(THREE.MathUtils.clamp(
+        gesture.startScale * now.distance / gesture.startDistance,
+        e.baseScale * cfg.minZoom,
+        e.baseScale * cfg.maxZoom
+      ));
+
+      // 회전 (세로축 기준, -180~180도 경계에서 튀지 않도록 보정)
+      let turn = now.angle - gesture.lastAngle;
+      turn = Math.atan2(Math.sin(turn), Math.cos(turn));
+      e.fit.rotation.y -= turn;
+      gesture.lastAngle = now.angle;
+    }
+
+    window.addEventListener("pointerdown", (ev) => {
+      if (!app || ev.target.closest("button")) return;
+
+      // 새 터치가 시작되면 남아 있던 기록 정리
+      if (ev.isPrimary) { pointers.clear(); drag = null; gesture = null; }
+      if (pointers.size >= 2) return;
+
+      pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+
+      if (pointers.size === 1) {
+        startDrag(ev.pointerId, ev.clientX, ev.clientY);
+      } else {
+        drag = null;      // 두 손가락이 되면 이동 중지
+        startGesture();
+      }
+    });
+
+    window.addEventListener("pointermove", (ev) => {
+      if (!pointers.has(ev.pointerId)) return;
+      ev.preventDefault();
+      pointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+
+      if (gesture) {
+        if (gesture.entry.disposed) { gesture = null; return; }
+        if (pointers.size === 2) updateGesture();
+        return;
+      }
+
+      if (!drag || ev.pointerId !== drag.pointerId) return;
+      // 이동 중 대상이 제거되면(영상 교체 등) 중지
+      if (drag.entry.disposed || !drag.object.parent) { drag = null; return; }
+
+      setRay(ev.clientX, ev.clientY);
+      if (!raycaster.ray.intersectPlane(dragPlane, dragPoint)) return;
+
+      dragPoint.add(drag.offset);
+      drag.object.parent.updateWorldMatrix(true, false);
+      drag.object.parent.worldToLocal(dragPoint);
+
+      if (drag.type === "model") {
+        drag.object.position.copy(dragPoint);
+      } else {
+        // 패널은 기본 위치와의 차이를 저장 (영상이 다시 만들어져도 유지)
+        drag.entry.moved[drag.type].copy(dragPoint).sub(drag.object.userData.base);
+        layoutPanels(drag.entry);
+      }
+    }, { passive: false });
+
+    function endPointer(ev) {
+      if (!pointers.delete(ev.pointerId)) return;
+      // 손가락 하나만 남아도 이동으로 이어지지 않게 해서 튐 방지
+      drag = null;
+      gesture = null;
+    }
+    window.addEventListener("pointerup", endPointer);
+    window.addEventListener("pointercancel", endPointer);
+
 
     startAR();
 
